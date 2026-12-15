@@ -1,85 +1,60 @@
 import json
-import requests
-import streamlit as st
+import os
+from typing import Literal
 
-# Configure page settings
-st.set_page_config(
-    page_title="AutoExpert Chat", page_icon="🚗", layout="centered"
-)
+from dotenv import load_dotenv
+from fastapi import FastAPI
+from fastapi.responses import StreamingResponse
+from ollama import AsyncClient
+from pydantic import BaseModel
 
-st.title("🚗 AutoExpert Chatbot")
-st.write(
-    "Ask me anything about cars, maintenance, or troubleshooting! Powered by your local Ollama model."
-)
+load_dotenv()
 
-# FastAPI backend endpoint
-BACKEND_URL = "http://localhost:8000/chat"
+OLLAMA_HOST = os.getenv("OLLAMA_HOST", "http://localhost:11434")
+MODEL_NAME = os.getenv("MODEL_NAME", "llama3.2")
 
-# Initialize chat history in session state if it doesn't exist
-if "messages" not in st.session_state:
-    st.session_state.messages = []
 
-# Display prior chat messages from history on app rerun
-for message in st.session_state.messages:
-    with st.chat_message(message["role"]):
-        st.markdown(message["content"])
+SYSTEM_PROMPT = "You are AutoExpert, a friendly expert. Give clear, short answers."
 
-# React to user input via the prompt bar at the bottom
-if prompt := st.chat_input("Ask AutoExpert a question..."):
-    # Append user message to state and display it
-    st.session_state.messages.append({"role": "user", "content": prompt})
-    with st.chat_message("user"):
-        st.markdown(prompt)
+app = FastAPI(title="AutoExpert Chat API")
+client = AsyncClient(host=OLLAMA_HOST, timeout=120)
 
-    # Format history for backend payload (expects role and content)
-    history_payload = [
-        {"role": m["role"], "content": m["content"]}
-        for m in st.session_state.messages[:-1]
-    ]
 
-    # Display assistant response container with streaming
-    with st.chat_message("assistant"):
-        message_placeholder = st.empty()
-        full_response = ""
 
+class Message(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str
+
+
+class ChatRequest(BaseModel):
+    message: str
+    history: list[Message] = []   
+
+
+@app.get("/health")
+async def health():
+    return {"status": "ok"}
+
+
+@app.post("/chat")
+async def chat(req: ChatRequest):
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+    messages += [m.model_dump() for m in req.history]
+    messages.append({"role": "user", "content": req.message})
+
+    async def event_stream():
         try:
-            # Send POST request to FastAPI backend with streaming enabled
-            response = requests.post(
-                BACKEND_URL,
-                json={"message": prompt, "history": history_payload},
-                stream=True,
-                timeout=60,
-            )
+            stream = await client.chat(model=MODEL_NAME, messages=messages, stream=True)
+            async for chunk in stream:
+                token = chunk["message"]["content"]
+                if token:
+                    yield f"data: {json.dumps(token)}\n\n"
+            yield "data: [DONE]\n\n"
+        except Exception as e:
+            yield f"event: error\ndata: {json.dumps(str(e))}\n\n"
 
-            # Process Server-Sent Events (SSE) stream
-            for line in response.iter_lines():
-                if line:
-                    decoded_line = line.decode("utf-8")
-                    if decoded_line.startswith("data: "):
-                        data_content = decoded_line[6:]
-
-                        # Check for completion signal
-                        if data_content == "[DONE]":
-                            break
-
-                        try:
-                            # Parse JSON chunk sent from FastAPI
-                            token = json.loads(data_content)
-                            full_response += token
-                            message_placeholder.markdown(
-                                full_response + "▌"
-                            )  # Typing cursor effect
-                        except json.JSONDecodeError:
-                            continue
-
-            # Final update without cursor
-            message_placeholder.markdown(full_response)
-
-        except requests.exceptions.RequestException as e:
-            full_response = f"⚠️ Error connecting to backend: {e}"
-            message_placeholder.markdown(full_response)
-
-        # Save assistant response to session state history
-        st.session_state.messages.append(
-            {"role": "assistant", "content": full_response}
-        )
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
